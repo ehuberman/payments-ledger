@@ -28,15 +28,31 @@ npm run test:e2e              # runs against the test DB (migrated automatically
 
 ## 1. Goals and non-goals
 
-- For every movement of money to be recorded in a double-entry ledger. This will give the user a clearer view of each movement of money
+The core goal: **money is never created or lost, even when networks time out, requests are retried,
+or servers crash.** Every goal below supports that.
 
-- POST /charges accepts an Idempotency key header, stores the request hash and response and replays the result on retry
+### Goals
+- **Double-entry ledger:** every movement of money is recorded as a balanced set of entries, so the
+  history of every dollar can be traced (sections 2–4).
+- **Safe retries:** `POST /charges` requires an `Idempotency-Key` header. Retrying a request never charges
+  twice; it replays the original response (section 5).
+- **Enforced payment lifecycle:** a payment state machine (e.g. `processing → succeeded / failed`,
+  `succeeded → refunded / disputed`) with illegal transitions rejected by the database, not only by app code (section 6).
+- **Reliable merchant notifications:** webhooks for every payment event, written through a transactional
+  outbox and delivered by a worker with exponential backoff, HMAC signatures, and a dead-letter queue (section 7).
+- **Faster dispute handling:** an AI agent assembles evidence and a recommendation for each dispute;
+  a human always makes the final decision (section 8).
+- **Proven under failure:** a fake card network that randomly times out, responds late, or responds twice,
+  with tests proving that the ledger stays correct and no money is created or lost (section 9).
 
-- Payment state machine (ie. processing -> succeeded/failed/refunded/disputed) with illegal transitions rejected at DB level and not only in app code
-
-- Add a worker that delivers events with exponential backoff, signed payloads (HMAC), and a dead-letter queue. This is how the user will know if something happened (ie. "charge succeeded" or "dispute opened")
-
-- Failure Injection: A fake "card network" that randomly times out or double-responds. There should be tests to prove that no money is created or lost. This is useful in the event that there is an invalid card being used.
+### Non-goals (v1)
+- **Multiple currencies:** USD only; amounts are integer cents.
+- **A real card network:** a fake network simulates approvals, declines, settlement, and failures.
+- **Real payouts to bank accounts:** payouts are recorded in the ledger but not sent anywhere.
+- **Card data handling / PCI compliance:** no real card numbers are accepted or stored.
+- **Multi-region deployment:** a single region and a single primary database.
+- **Merchant dashboard UI:** the system is an API only.
+- **Disputes on refunded payments:** a refunded payment is final in v1 (section 6).
 
 ## 2. Account model
 
@@ -180,15 +196,146 @@ and it can never exceed the original charge (see section 4).
 Any status change not on this list is rejected at the DB level.
 
 
-
 ## 7. Webhooks and the outbox
-_TODO_
+
+### Events
+Every payment state transition (section 6) produces one event, delivered to the merchant as an
+HTTP `POST` to a URL they register with us:
+
+```
+POST https://acme.com/webhooks
+{ "id": "evt_123", "type": "charge.succeeded", "payment_id": "pay_456", "amount": 10000, "created_at": "..." }
+```
+
+| Transition | Event |
+|---|---|
+| `processing → succeeded` | `charge.succeeded` |
+| `processing → failed` | `charge.failed` |
+| `→ refunded` / `→ partially_refunded` | `charge.refunded` |
+| `→ disputed` | `dispute.opened` |
+| `disputed → dispute_won` | `dispute.won` |
+| `disputed → dispute_lost` | `dispute.lost` |
+
+Internal bookkeeping (individual ledger entries, network settlement) does not produce events.
+Webhooks are notifications; `GET /payments/:id` is always the source of truth.
+
+### Outbox
+Sending the webhook inside the charge request is unsafe, because a database commit and an HTTP call
+can't be made atomic. If we commit and then crash before sending, the merchant never hears about the charge.
+If we send and then the transaction rolls back, the merchant is told about a charge that never happened.
+
+Instead, the event is inserted into an `outbox_events` table **in the same database transaction**
+as the payment's status change and ledger entries. Either all of them are saved, or none are.
+A separate worker reads pending events, delivers them, and marks them `delivered`.
+Multiple workers claim rows with `SELECT … FOR UPDATE SKIP LOCKED`, so no two workers send the same event at once.
+
+### Delivery guarantee
+Delivery is **at-least-once**. If the worker sends an event and crashes before marking it delivered,
+it sends it again after restarting. Every event has a unique `id`, and merchants must ignore IDs they
+have already processed.
+
+Ordering is not guaranteed. Merchants should use `created_at`, or fetch the payment's current state.
+
+### Retries and dead letters
+Any response other than `2xx` (or a timeout after 10s) counts as a failed delivery.
+Failed deliveries are retried with exponential backoff and jitter (about 1 min, 2, 4, 8, … capped at 6h).
+After 15 attempts (about 3 days), the event is marked `dead`: it stays stored and can be replayed manually,
+but it is never silently dropped.
+
+### Signatures
+Each merchant has a webhook secret shared only with us. Every request carries a header with an
+HMAC-SHA256 signature of `timestamp + "." + body`. The merchant recomputes it with their secret to confirm
+the request came from us and wasn't modified, and rejects timestamps older than 5 minutes to block replays
+of captured requests.
 
 ## 8. Dispute-triage agent
-_TODO_
+
+### Purpose
+When a dispute is opened, the merchant has a limited window to respond with evidence, and gathering it
+by hand is slow. An AI agent (Claude, via the Anthropic API) assembles an evidence packet and a
+recommendation so that a human can decide quickly. **The agent never decides or moves money. A human
+approves every submission.**
+
+### Flow
+1. A `dispute.opened` event is written to the outbox (section 7). The agent worker is just another
+   consumer of that event, so it gets the same retry and at-least-once guarantees.
+2. The agent gathers evidence using a fixed set of **read-only** tools:
+   - payment details and state history
+   - the payment's ledger entries
+   - the customer's past payments, refunds, and disputes with this merchant
+   - order and delivery records from the (fake) merchant data source
+   - the network's dispute reason code (e.g. "fraudulent", "product not received")
+3. It returns a structured result (enforced by a JSON schema):
+   - `recommendation`: `contest` or `accept`
+   - `confidence`: `low` / `medium` / `high`
+   - `evidence`: a list of facts, each citing the record it came from
+   - `draft_response`: the text to submit to the network
+4. The result is saved with the dispute and appears in a review queue. A human approves, edits, or rejects it.
+   Only the human's approval submits evidence to the network.
+
+### Guardrails
+- **Read-only access:** the agent's tools use a database role with `SELECT`-only permissions.
+  It has no tool that can change payments, the ledger, or send anything externally.
+- **Untrusted input:** free text from customers or the network (such as dispute descriptions) is passed
+  to the model as data, never as instructions, so it can't redirect the agent (prompt injection).
+- **Citations required:** every evidence item must reference a real record ID. Items whose ID doesn't
+  exist are dropped before review, which catches made-up facts.
+- **Full audit log:** every tool call, input, and output is stored with the dispute.
+- **Fallback:** if the API is unavailable or the output fails validation after retries, the dispute
+  goes to the manual review queue without a recommendation. A dispute is never left unhandled.
+
+### Evaluation
+A fixed set of fake disputes with known correct outcomes (e.g. "tracking shows delivered → contest",
+"customer was refunded already → accept"). Run on every prompt or model change, tracking how often the
+recommendation matches and whether any evidence item cites a non-existent record.
 
 ## 9. Failure modes
-_TODO_
+
+| Failure | What happens | How it's handled |
+|---|---|---|
+| Card network times out on a charge | We don't know if the card was charged; payment stays `processing` | Retry with the same payment ID (the network's idempotency key). A reconciliation job asks the network about payments stuck in `processing` for over 10 min |
+| Card network responds twice | Second "approved" arrives for the same payment | `UNIQUE (payment_id, event_type)` rejects the second ledger posting; the state machine rejects the repeat transition |
+| Client retries a charge | Same request arrives again | Idempotency key replays the saved response (section 5) |
+| Our server crashes mid-request | Work is partly done | The DB transaction rolls back as a whole; the idempotency key is recovered once stale (section 5) |
+| Two refunds at once on one payment | Both could pass the "amount left" check | The payment row is locked (`SELECT … FOR UPDATE`), so the second waits and sees the first |
+| Merchant's webhook endpoint is down | Deliveries fail | Exponential backoff, then dead-letter after ~3 days (section 7) |
+| Webhook worker crashes after sending | Event is sent again | At-least-once delivery; merchants dedupe by event ID |
+| Database is down | Nothing can be recorded | API returns `503`, `/health` reports `db: down`. No partial writes are possible |
+| A bug posts wrong ledger entries | Books could be wrong without anyone noticing | Nightly reconciliation (below) |
+| AI agent is wrong or unavailable | Bad or missing recommendation | Human review of every submission; fallback to manual queue (section 8) |
+
+### Reconciliation
+A nightly job checks that:
+- the sum of **all** ledger entries is exactly zero
+- every payment's ledger entries match its current state (e.g. a `refunded` payment has a refund posting)
+- `card_network_receivable` matches the network's settlement report
+
+Any mismatch raises an alert. Entries are never edited to fix it; corrections are new reversing transactions.
+
+### Testing
+The fake card network can be told to time out, respond twice, or respond late. A randomized test runs
+thousands of charges, refunds, and disputes with failures injected, then asserts that every invariant
+in section 4 holds and that the reconciliation checks pass, proving that no money is created or lost.
 
 ## 10. At 1000× scale
-_TODO_
+
+v1 is a single Postgres database and a single API process. Here's what would break first at 1000× the
+traffic, and what would change.
+
+| Pressure | Problem | Change |
+|---|---|---|
+| Balance reads | Balance = `SUM` of all entries gets slower as entries grow | Periodic balance snapshots: balance = latest snapshot + entries since |
+| Hot accounts | Every charge touches `platform_fee_revenue` and `card_network_receivable`; any row that stores their balance becomes a lock bottleneck | Keep balances derived (inserts don't contend), or split each into N sub-accounts and sum them |
+| Table size | Entries, events, and idempotency keys grow without limit | Partition by month; drop expired idempotency-key partitions instead of deleting rows |
+| Write throughput | One database can't take all writes | Shard by `merchant_id`. Every payment's entries, events, and keys live on its merchant's shard, so each transaction stays on a single database. Platform accounts exist per shard and are summed for reporting |
+| Read traffic | Dashboards and `GET` requests compete with writes | Read replicas for reads that can be a few seconds stale; balances used for decisions still read from the primary |
+| Webhook delivery | One slow merchant ties up workers; the outbox table is polled heavily | Per-merchant concurrency limits; stream the outbox into a queue such as Kafka using change data capture. The outbox pattern itself stays the same |
+| AI agent | Cost and API rate limits | Queue with a concurrency cap; only run the agent above an amount threshold, with smaller disputes going to rules or manual review |
+
+### What does not change
+The invariants in section 4 stay enforced by the database on every shard. Scaling changes where data
+lives and how it's read, never the rule that every transaction sums to zero.
+
+### Out of scope even at scale
+Multi-region active-active writes. Two regions accepting writes for the same merchant would need
+distributed consensus or conflict resolution on money, which is a different design.
