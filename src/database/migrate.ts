@@ -1,21 +1,11 @@
-import { promises as fs } from 'fs';
-import * as path from 'path';
-import {
-  FileMigrationProvider,
-  Kysely,
-  MigrationResultSet,
-  Migrator,
-} from 'kysely';
+import { Kysely, MigrationResultSet, Migrator } from 'kysely';
 import { createDb } from './create-db';
+import { migrations } from './migrations';
 
 function migratorFor(db: Kysely<any>): Migrator {
   return new Migrator({
     db,
-    provider: new FileMigrationProvider({
-      fs,
-      path,
-      migrationFolder: path.join(__dirname, 'migrations'),
-    }),
+    provider: { getMigrations: () => Promise.resolve(migrations) },
   });
 }
 

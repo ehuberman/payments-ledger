@@ -142,7 +142,7 @@ so that no app bug, new code path, or manual SQL can break it.
 | Entries are append-only (never updated or deleted) | DB | Trigger that rejects UPDATE and DELETE on entries |
 | Amounts are whole cents and never zero | DB | `bigint` column + `CHECK (amount <> 0)` |
 | Every entry belongs to a real account and a real transaction | DB | Foreign keys |
-| One business event posts at most once (no double charge on retry or duplicate network response) | DB | `UNIQUE (payment_id, event_type)` on journal transactions |
+| One business event posts at most once (no double charge on retry or duplicate network response) | DB | `UNIQUE (event_key)` on journal transactions, one key per business event (e.g. `charge:pay_123:succeeded`, `refund:ref_456`) so partial refunds still work |
 | v1 is USD only | DB | `CHECK (currency = 'USD')` |
 | Balances are always derived from entries, never stored and edited separately | Design | Balance = `SUM(amount)` per account |
 | A refund can't exceed what's left of the original charge | App | Check inside the DB transaction, with the payment row locked (`SELECT … FOR UPDATE`) |
@@ -170,7 +170,7 @@ Keys stuck `in_progress` for over 60s are recovered by asking the network for th
 
 **Retention:** keys expire after 24h. `5xx` errors that happen before the network call are not saved.
 
-**Second layer:** the ledger's `UNIQUE (payment_id, event_type)` (section 4) stops double-posting
+**Second layer:** the ledger's `UNIQUE (event_key)` (section 4) stops double-posting
 even if a duplicate gets past this layer.
 
 
@@ -294,7 +294,7 @@ recommendation matches and whether any evidence item cites a non-existent record
 | Failure | What happens | How it's handled |
 |---|---|---|
 | Card network times out on a charge | We don't know if the card was charged; payment stays `processing` | Retry with the same payment ID (the network's idempotency key). A reconciliation job asks the network about payments stuck in `processing` for over 10 min |
-| Card network responds twice | Second "approved" arrives for the same payment | `UNIQUE (payment_id, event_type)` rejects the second ledger posting; the state machine rejects the repeat transition |
+| Card network responds twice | Second "approved" arrives for the same payment | `UNIQUE (event_key)` rejects the second ledger posting; the state machine rejects the repeat transition |
 | Client retries a charge | Same request arrives again | Idempotency key replays the saved response (section 5) |
 | Our server crashes mid-request | Work is partly done | The DB transaction rolls back as a whole; the idempotency key is recovered once stale (section 5) |
 | Two refunds at once on one payment | Both could pass the "amount left" check | The payment row is locked (`SELECT … FOR UPDATE`), so the second waits and sees the first |
