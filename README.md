@@ -32,9 +32,9 @@ npm run test:e2e              # runs against the test DB (migrated automatically
 
 - POST /charges accepts an Idempotency key header, stores the request hash and response and replays the result on retry
 
-- Payment state machine (ie. processing -> succeeded/failed/refunded/disputed) with illegal transacctions rejected at DB level and not only in app code
+- Payment state machine (ie. processing -> succeeded/failed/refunded/disputed) with illegal transitions rejected at DB level and not only in app code
 
-- Add a worker that delivers events with exponential backoff, signed payloads (HMAC), and a dead-letter queue. This is how the user will know if something happend (ie. "charge succeeded" or "dispute opened")
+- Add a worker that delivers events with exponential backoff, signed payloads (HMAC), and a dead-letter queue. This is how the user will know if something happened (ie. "charge succeeded" or "dispute opened")
 
 - Failure Injection: A fake "card network" that randomly times out or double-responds. There should be tests to prove that no money is created or lost. This is useful in the event that there is an invalid card being used.
 
@@ -159,6 +159,26 @@ even if a duplicate gets past this layer.
 
 
 ## 6. Payment state machine
+
+```
+processing         -> succeeded
+processing         -> failed
+succeeded          -> refunded
+succeeded          -> partially_refunded
+succeeded          -> disputed
+partially_refunded -> refunded
+partially_refunded -> disputed
+disputed           -> dispute_won
+disputed           -> dispute_lost
+```
+
+Final states (no arrows out): `failed`, `refunded`, `dispute_won`, `dispute_lost`.
+
+Further partial refunds keep the status at `partially_refunded`; only the refunded amount changes,
+and it can never exceed the original charge (see section 4).
+
+Any status change not on this list is rejected at the DB level.
+
 
 
 ## 7. Webhooks and the outbox
