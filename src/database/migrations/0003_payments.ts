@@ -23,8 +23,55 @@ export async function up(db: Kysely<any>): Promise<void> {
       updated_at      timestamptz NOT NULL DEFAULT now()
     )
   `.execute(db);
+  await sql`
+    CREATE FUNCTION payments_guard() RETURNS trigger
+    LANGUAGE plpgsql AS $$
+    BEGIN
+      -- A new payment must start at the beginning of the state machine, with
+      -- nothing refunded or disputed yet. (There is no OLD row on INSERT.)
+      IF TG_OP = 'INSERT' THEN
+        IF NEW.status <> 'processing'
+           OR NEW.refunded_amount <> 0
+           OR NEW.dispute_id IS NOT NULL
+           OR NEW.disputed_amount IS NOT NULL THEN
+          RAISE EXCEPTION 'a new payment must start in processing with nothing refunded or disputed (got status %)', NEW.status
+            USING ERRCODE = 'check_violation';
+        END IF;
+        RETURN NEW;
+      END IF;
+
+      -- UPDATE only from here: section 6 state machine, checking the move OLD.status -> NEW.status.
+      -- Updates that keep the status (e.g. a further partial refund) skip the check.
+      IF NEW.status <> OLD.status AND (OLD.status, NEW.status) NOT IN (
+        ('processing',         'succeeded'),
+        ('processing',         'failed'),
+        ('succeeded',          'refunded'),
+        ('succeeded',          'partially_refunded'),
+        ('succeeded',          'disputed'),
+        ('partially_refunded', 'refunded'),
+        ('partially_refunded', 'disputed'),
+        ('disputed',           'dispute_won'),
+        ('disputed',           'dispute_lost')
+      ) THEN
+        RAISE EXCEPTION 'payment %: status change % -> % is not allowed', OLD.id, OLD.status, NEW.status
+          USING ERRCODE = 'check_violation';
+      END IF;
+
+      -- Change the row being saved; an UPDATE here would re-fire this trigger.
+      NEW.updated_at := now();
+      RETURN NEW;
+    END
+    $$
+  `.execute(db);
+
+  await sql`
+    CREATE TRIGGER payment_guard_trigger
+    BEFORE INSERT OR UPDATE ON payments
+    FOR EACH ROW EXECUTE FUNCTION payments_guard()
+  `.execute(db);
 }
 
 export async function down(db: Kysely<any>): Promise<void> {
   await sql`DROP TABLE payments`.execute(db);
+  await sql`DROP FUNCTION payments_guard()`.execute(db);
 }
