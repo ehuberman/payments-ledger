@@ -69,6 +69,12 @@ export async function up(db: Kysely<any>): Promise<void> {
     BEFORE INSERT OR UPDATE ON payments
     FOR EACH ROW EXECUTE FUNCTION payments_guard()
   `.execute(db);
+
+  await sql `
+    ALTER TABLE journal_transactions 
+    ADD CONSTRAINT payment_id FOREIGN KEY(payment_id)
+    REFERENCES payments(id)
+  `.execute(db)
 }
 
 export async function down(db: Kysely<any>): Promise<void> {
