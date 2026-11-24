@@ -70,14 +70,17 @@ export async function up(db: Kysely<any>): Promise<void> {
     FOR EACH ROW EXECUTE FUNCTION payments_guard()
   `.execute(db);
 
-  await sql `
+  await sql`
     ALTER TABLE journal_transactions 
-    ADD CONSTRAINT payment_id FOREIGN KEY(payment_id)
+    ADD CONSTRAINT journal_transactions_payment_id_fkey FOREIGN KEY(payment_id)
     REFERENCES payments(id)
-  `.execute(db)
+  `.execute(db);
 }
 
 export async function down(db: Kysely<any>): Promise<void> {
+  await sql`ALTER TABLE journal_transactions DROP CONSTRAINT journal_transactions_payment_id_fkey`.execute(
+    db,
+  );
   await sql`DROP TABLE payments`.execute(db);
   await sql`DROP FUNCTION payments_guard()`.execute(db);
 }

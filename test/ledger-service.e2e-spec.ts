@@ -40,8 +40,21 @@ describe('LedgerService', () => {
     ) as Record<PlatformAccount, bigint>;
   }
 
+  /**
+   * Postings about a payment must reference a real one (FK from migration 0003).
+   * Inserted directly: these tests exercise the ledger, not payment states.
+   */
+  async function newPayment(merchantId: string): Promise<string> {
+    const row = await db
+      .insertInto('payments')
+      .values({ merchant_id: merchantId, amount: 10000n, fee: 300n })
+      .returning('id')
+      .executeTakeFirstOrThrow();
+    return row.id;
+  }
+
   /** The $100 charge with a $3 fee from design doc section 3. */
-  const charge = (merchantId: string, paymentId = randomUUID()) => ({
+  const charge = (merchantId: string, paymentId: string) => ({
     type: 'charge_succeeded' as const,
     paymentId,
     merchantId,
@@ -64,7 +77,7 @@ describe('LedgerService', () => {
     const merchantId = newMerchant();
     const before = await platformBalances();
 
-    await ledger.post(charge(merchantId));
+    await ledger.post(charge(merchantId, await newPayment(merchantId)));
     expect(await ledger.balance({ merchantId })).toBe(-9700n);
 
     await ledger.post({
@@ -89,7 +102,7 @@ describe('LedgerService', () => {
 
   it('full refund leaves the merchant owing the fee', async () => {
     const merchantId = newMerchant();
-    const paymentId = randomUUID();
+    const paymentId = await newPayment(merchantId);
     await ledger.post(charge(merchantId, paymentId));
     await ledger.post({
       type: 'refund',
@@ -104,7 +117,7 @@ describe('LedgerService', () => {
 
   it('two partial refunds on one payment both post', async () => {
     const merchantId = newMerchant();
-    const paymentId = randomUUID();
+    const paymentId = await newPayment(merchantId);
     await ledger.post(charge(merchantId, paymentId));
     for (const amount of [2500n, 1500n]) {
       const result = await ledger.post({
@@ -122,7 +135,7 @@ describe('LedgerService', () => {
 
   it('dispute opened then won restores the merchant balance', async () => {
     const merchantId = newMerchant();
-    const paymentId = randomUUID();
+    const paymentId = await newPayment(merchantId);
     const disputeId = randomUUID();
     const dispute = { disputeId, paymentId, merchantId, amount: 10000n };
     await ledger.post(charge(merchantId, paymentId));
@@ -136,7 +149,7 @@ describe('LedgerService', () => {
 
   it('creates a merchant account on first use', async () => {
     const merchantId = newMerchant();
-    await ledger.post(charge(merchantId));
+    await ledger.post(charge(merchantId, await newPayment(merchantId)));
 
     const account = await db
       .selectFrom('accounts')
@@ -152,7 +165,7 @@ describe('LedgerService', () => {
 
   it('posting the same event again is a no-op that returns the original', async () => {
     const merchantId = newMerchant();
-    const event = charge(merchantId);
+    const event = charge(merchantId, await newPayment(merchantId));
 
     const first = await ledger.post(event);
     const second = await ledger.post(event);
@@ -167,7 +180,7 @@ describe('LedgerService', () => {
 
   it('concurrent duplicates post exactly once', async () => {
     const merchantId = newMerchant();
-    const event = charge(merchantId);
+    const event = charge(merchantId, await newPayment(merchantId));
 
     const results = await Promise.all([
       ledger.post(event),
@@ -182,7 +195,7 @@ describe('LedgerService', () => {
 
   it('rejects the same event key with different contents', async () => {
     const merchantId = newMerchant();
-    const event = charge(merchantId);
+    const event = charge(merchantId, await newPayment(merchantId));
     await ledger.post(event);
 
     await expect(ledger.post({ ...event, fee: 500n })).rejects.toThrow(
@@ -196,7 +209,10 @@ describe('LedgerService', () => {
 
     await expect(
       db.transaction().execute(async (trx) => {
-        await ledger.post(charge(merchantId), trx);
+        await ledger.post(
+          charge(merchantId, await newPayment(merchantId)),
+          trx,
+        );
         throw new Error('caller failed after posting');
       }),
     ).rejects.toThrow('caller failed after posting');
