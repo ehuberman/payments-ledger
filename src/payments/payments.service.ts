@@ -1,8 +1,11 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { Kysely } from 'kysely';
+import { Kysely, Selectable, Transaction } from 'kysely';
 import { DB } from '../database/database.module';
-import { Database } from '../database/schema';
+import { Database, PaymentsTable } from '../database/schema';
 import { LedgerService } from '../ledger/ledger.service';
+
+/** A payment row as read from the database. */
+export type Payment = Selectable<PaymentsTable>;
 
 /**
  * Moves payments through the section 6 state machine and posts the matching
@@ -23,7 +26,7 @@ export class PaymentsService {
     merchantId: string;
     amount: bigint;
     fee: bigint;
-  }) {
+  }): Promise<Payment> {
     const newPayment = await this.db
       .insertInto('payments')
       .values({ merchant_id: merchantId, amount, fee })
@@ -33,19 +36,8 @@ export class PaymentsService {
   }
 
   /** The card network approved the charge: post it and move to succeeded. */
-  async markSucceeded(paymentId: string) {
-    return this.db.transaction().execute(async (trx) => {
-      // Lock the row so concurrent changes to this payment wait their turn.
-      const payment = await trx
-        .selectFrom('payments')
-        .selectAll()
-        .where('id', '=', paymentId)
-        .forUpdate()
-        .executeTakeFirst();
-
-      if (payment === undefined) {
-        throw new Error(`payment ${paymentId} not found`);
-      }
+  markSucceeded(paymentId: string): Promise<Payment> {
+    return this.withLockedPayment(paymentId, async (trx, payment) => {
       if (payment.status !== 'processing') {
         throw new Error(
           `payment ${paymentId}: status change ${payment.status} -> succeeded is not allowed`,
@@ -72,9 +64,35 @@ export class PaymentsService {
         .executeTakeFirstOrThrow();
     });
   }
-  async markFailed(paymentId: string){
+
+  /** The card network declined the charge. No money moved, so nothing posts. */
+  markFailed(paymentId: string): Promise<Payment> {
+    return this.withLockedPayment(paymentId, async (trx, payment) => {
+      if (payment.status !== 'processing') {
+        throw new Error(
+          `payment ${paymentId}: status change ${payment.status} -> failed is not allowed`,
+        );
+      }
+
+      return trx
+        .updateTable('payments')
+        .set({ status: 'failed' })
+        .where('id', '=', paymentId)
+        .returningAll()
+        .executeTakeFirstOrThrow();
+    });
+  }
+
+  /**
+   * Runs `fn` in a DB transaction with the payment row locked
+   * (SELECT … FOR UPDATE), so concurrent changes to one payment happen one at
+   * a time. Throws if the payment doesn't exist.
+   */
+  private withLockedPayment<T>(
+    paymentId: string,
+    fn: (trx: Transaction<Database>, payment: Payment) => Promise<T>,
+  ): Promise<T> {
     return this.db.transaction().execute(async (trx) => {
-      // Lock the row so concurrent changes to this payment wait their turn.
       const payment = await trx
         .selectFrom('payments')
         .selectAll()
@@ -85,19 +103,8 @@ export class PaymentsService {
       if (payment === undefined) {
         throw new Error(`payment ${paymentId} not found`);
       }
-      if (payment.status !== 'processing') {
-        throw new Error(
-          `payment ${paymentId}: status change ${payment.status} -> failed is not allowed`,
-        );
-      }
 
-      // Pass trx: the posting and the status change commit or roll back together
-      return trx
-        .updateTable('payments')
-        .set({ status: 'failed' })
-        .where('id', '=', paymentId)
-        .returningAll()
-        .executeTakeFirstOrThrow();
+      return fn(trx, payment);
     });
   }
 }
