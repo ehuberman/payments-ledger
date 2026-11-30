@@ -107,4 +107,56 @@ export class PaymentsService {
       return fn(trx, payment);
     });
   }
+
+  refund(
+    paymentId: string,
+    { refundId, amount }: { refundId: string; amount: bigint },
+  ): Promise<Payment> {
+    return this.withLockedPayment(paymentId, async (trx, payment) => {
+      // 1. Post first, with trx, so it rolls back if anything below throws.
+      const posted = await this.ledger.post(
+        {
+          type: 'refund',
+          refundId,
+          paymentId: payment.id,
+          merchantId: payment.merchant_id,
+          amount,
+        },
+        trx,
+      );
+
+      // 2. This refundId was posted before, so this is a retry. Return as-is.
+      if (!posted.created) {
+        return payment;
+      }
+
+      // 3. Only a succeeded or partially refunded payment can be refunded.
+      if (
+        payment.status !== 'succeeded' &&
+        payment.status !== 'partially_refunded'
+      ) {
+        throw new Error(
+          'payment status must be succeeded or partially_refunded',
+        );
+      }
+
+      // 4. Can't give back more than is left.
+      if (amount > payment.amount - payment.refunded_amount) {
+        throw new Error('amount cannot be greater than what is left to refund');
+      }
+
+      // 5. New running total; fully refunded once it reaches the payment amount.
+      const newRefunded = payment.refunded_amount + amount;
+      const newStatus =
+        newRefunded === payment.amount ? 'refunded' : 'partially_refunded';
+
+      // 6. Save both changes to this payment only.
+      return trx
+        .updateTable('payments')
+        .set({ refunded_amount: newRefunded, status: newStatus })
+        .where('id', '=', paymentId)
+        .returningAll()
+        .executeTakeFirstOrThrow();
+    });
+  }
 }
