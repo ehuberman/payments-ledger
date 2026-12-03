@@ -1,8 +1,22 @@
 # payments-ledger
 
-A payments backend with a double-entry ledger, an idempotent charge API, retry-safe webhooks via a transactional outbox, and an AI dispute-triage agent that assembles evidence for human review.
+A payments backend designed around a double-entry ledger, idempotent money movements, retry-safe webhooks via a transactional outbox, and an AI dispute-triage agent that assembles evidence for human review. See [Status](#status) for what is built so far.
 
 > 🚧 Work in progress. The design doc below is written before the code it describes.
+
+## Status
+
+**Built and tested** (end-to-end tests against a real PostgreSQL database):
+
+- **Double-entry ledger:** every transaction's entries must sum to zero, checked by the database at commit, so money is never created or lost. Entries can't be edited or deleted, and balances are always derived from entries (§2, §4).
+- **Idempotent posting:** every ledger event has a unique key. A retry returns the original result instead of posting twice, and a retry with the same key but different details is rejected (§5).
+- **Payment lifecycle:** create a payment, then mark it succeeded (posting the charge) or failed (§6).
+- **Refunds:** partial and full. Two refunds arriving at the same moment can't both spend the same money (row lock), a refund can never exceed what is left, and a retried refund returns the same result as the original. The ledger posting and the payment update commit or roll back together.
+- **Database guards:** a trigger enforces the payment state machine, rejecting illegal status changes (e.g. `failed → succeeded`) even if the service code has a bug. New payments must start in `processing` with nothing refunded or disputed (§6).
+
+**Next:** disputes (open / won / lost).
+
+**Designed, not yet built:** webhooks and the transactional outbox (§7), the dispute-triage agent (§8).
 
 ## Stack
 
