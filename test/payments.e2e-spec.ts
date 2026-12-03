@@ -1,0 +1,237 @@
+import { randomUUID } from 'crypto';
+import { Kysely } from 'kysely';
+import { createDb } from '../src/database/create-db';
+import { Database } from '../src/database/schema';
+import { LedgerService } from '../src/ledger/ledger.service';
+import { PaymentsService } from '../src/payments/payments.service';
+
+/**
+ * PaymentsService against the real test database.
+ * Run just this file with: npm run test:e2e -- payments.e2e
+ */
+describe('PaymentsService', () => {
+  let db: Kysely<Database>;
+  let ledger: LedgerService;
+  let payments: PaymentsService;
+
+  /** Unique per test: the test DB isn't wiped between runs, so balances accumulate. */
+  const newMerchant = () => `m_${randomUUID().slice(0, 8)}`;
+
+  beforeAll(() => {
+    db = createDb(process.env.DATABASE_URL!);
+    ledger = new LedgerService(db);
+    payments = new PaymentsService(db, ledger);
+  });
+
+  afterAll(async () => {
+    await db.destroy();
+  });
+
+  it('create: a new payment starts in processing', async () => {
+    const payment = await payments.create({
+      merchantId: 'acme',
+      amount: 10000n,
+      fee: 300n,
+    });
+
+    expect(payment).toMatchObject({
+      merchant_id: 'acme',
+      amount: 10000n,
+      fee: 300n,
+      status: 'processing',
+      refunded_amount: 0n,
+    });
+  });
+
+  it('markSucceeded: moves processing -> succeeded', async () => {
+    const merchantId = newMerchant();
+    const payment = await payments.create({
+      merchantId,
+      amount: 10000n,
+      fee: 300n,
+    });
+
+    const succeeded = await payments.markSucceeded(payment.id);
+
+    expect(succeeded.status).toBe('succeeded');
+    // The charge was posted: the merchant is owed $97 (credit = negative).
+    expect(await ledger.balance({ merchantId })).toBe(-9700n);
+  });
+
+  it('markSucceeded: a second "succeeded" is rejected and posts nothing', async () => {
+    const merchantId = newMerchant();
+    const payment = await payments.create({
+      merchantId,
+      amount: 10000n,
+      fee: 300n,
+    });
+    await payments.markSucceeded(payment.id);
+
+    await expect(payments.markSucceeded(payment.id)).rejects.toThrow(
+      'status change succeeded -> succeeded is not allowed',
+    );
+    expect(await ledger.balance({ merchantId })).toBe(-9700n);
+  });
+
+  it('markSucceeded: rejects an unknown payment', async () => {
+    await expect(
+      payments.markSucceeded('00000000-0000-0000-0000-000000000000'),
+    ).rejects.toThrow('not found');
+  });
+
+  it('markFailed: moves processing -> failed and posts nothing', async () => {
+    const merchantId = newMerchant();
+    const payment = await payments.create({
+      merchantId,
+      amount: 10000n,
+      fee: 300n,
+    });
+
+    const failed = await payments.markFailed(payment.id);
+
+    expect(failed.status).toBe('failed');
+    expect(await ledger.balance({ merchantId })).toBe(0n);
+  });
+
+  it('markFailed: failed is final, so a later success is rejected', async () => {
+    const merchantId = newMerchant();
+    const payment = await payments.create({
+      merchantId,
+      amount: 10000n,
+      fee: 300n,
+    });
+    await payments.markFailed(payment.id);
+
+    await expect(payments.markSucceeded(payment.id)).rejects.toThrow(
+      'status change failed -> succeeded is not allowed',
+    );
+    expect(await ledger.balance({ merchantId })).toBe(0n);
+  });
+
+  describe('refund', () => {
+    /** A $100 payment ($3 fee) that has succeeded: merchant balance -9700. */
+    const succeededPayment = async () => {
+      const merchantId = newMerchant();
+      const payment = await payments.create({
+        merchantId,
+        amount: 10000n,
+        fee: 300n,
+      });
+      await payments.markSucceeded(payment.id);
+      return { merchantId, paymentId: payment.id };
+    };
+    const newRefundId = () => `r_${randomUUID()}`;
+
+    it('the timeline: partial, partial, too much, the rest, then nothing left', async () => {
+      const { merchantId, paymentId } = await succeededPayment();
+
+      // Row 1: $30 of $100.
+      let p = await payments.refund(paymentId, {
+        refundId: newRefundId(),
+        amount: 3000n,
+      });
+      expect(p).toMatchObject({
+        status: 'partially_refunded',
+        refunded_amount: 3000n,
+      });
+
+      // Row 2: $50 more, $80 total.
+      p = await payments.refund(paymentId, {
+        refundId: newRefundId(),
+        amount: 5000n,
+      });
+      expect(p).toMatchObject({
+        status: 'partially_refunded',
+        refunded_amount: 8000n,
+      });
+
+      // Row 3: $40 asked, only $20 left.
+      await expect(
+        payments.refund(paymentId, { refundId: newRefundId(), amount: 4000n }),
+      ).rejects.toThrow('greater than what is left');
+
+      // Row 4: exactly the $20 left.
+      p = await payments.refund(paymentId, {
+        refundId: newRefundId(),
+        amount: 2000n,
+      });
+      expect(p).toMatchObject({ status: 'refunded', refunded_amount: 10000n });
+
+      // Row 5: refunded is final.
+      await expect(
+        payments.refund(paymentId, { refundId: newRefundId(), amount: 100n }),
+      ).rejects.toThrow('must be succeeded or partially_refunded');
+
+      // Merchant gave back all $100 but keeps paying the $3 fee: -9700 + 10000.
+      expect(await ledger.balance({ merchantId })).toBe(300n);
+    });
+
+    it('a rejected refund rolls back its ledger posting', async () => {
+      const { merchantId, paymentId } = await succeededPayment();
+
+      await expect(
+        payments.refund(paymentId, { refundId: newRefundId(), amount: 20000n }),
+      ).rejects.toThrow('greater than what is left');
+
+      // The posting ran first, then the throw undid it.
+      expect(await ledger.balance({ merchantId })).toBe(-9700n);
+    });
+
+    it('a retry with the same refundId refunds only once', async () => {
+      const { merchantId, paymentId } = await succeededPayment();
+      const refundId = newRefundId();
+
+      await payments.refund(paymentId, { refundId, amount: 3000n });
+      const retried = await payments.refund(paymentId, {
+        refundId,
+        amount: 3000n,
+      });
+
+      expect(retried).toMatchObject({
+        status: 'partially_refunded',
+        refunded_amount: 3000n,
+      });
+      expect(await ledger.balance({ merchantId })).toBe(-6700n);
+    });
+
+    it('a retry of a full refund returns the payment instead of failing', async () => {
+      // Why retry is checked before status: the second call sees "refunded".
+      const { paymentId } = await succeededPayment();
+      const refundId = newRefundId();
+
+      await payments.refund(paymentId, { refundId, amount: 10000n });
+      const retried = await payments.refund(paymentId, {
+        refundId,
+        amount: 10000n,
+      });
+
+      expect(retried.status).toBe('refunded');
+    });
+
+    it('two refunds at the same moment cannot both spend the same money', async () => {
+      const { merchantId, paymentId } = await succeededPayment();
+
+      // $60 + $60 on a $100 payment: the lock makes one wait, then it sees $40 left.
+      const results = await Promise.allSettled([
+        payments.refund(paymentId, { refundId: newRefundId(), amount: 6000n }),
+        payments.refund(paymentId, { refundId: newRefundId(), amount: 6000n }),
+      ]);
+
+      expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+      expect(results.filter((r) => r.status === 'rejected')).toHaveLength(1);
+      expect(await ledger.balance({ merchantId })).toBe(-9700n + 6000n);
+    });
+
+    it('cannot refund a payment that never succeeded', async () => {
+      const payment = await payments.create({
+        merchantId: newMerchant(),
+        amount: 10000n,
+        fee: 300n,
+      });
+
+      await expect(
+        payments.refund(payment.id, { refundId: newRefundId(), amount: 1000n }),
+      ).rejects.toThrow('must be succeeded or partially_refunded');
+    });
+  });
+});

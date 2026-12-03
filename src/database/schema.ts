@@ -49,4 +49,37 @@ export interface Database {
   journal_transactions: JournalTransactionsTable;
   entries: EntriesTable;
   account_balances: AccountBalancesView;
+  payments: PaymentsTable;
+}
+
+export type PaymentStatus =
+  | 'processing'
+  | 'succeeded'
+  | 'failed'
+  | 'refunded'
+  | 'partially_refunded'
+  | 'disputed'
+  | 'dispute_won'
+  | 'dispute_lost';
+
+export interface PaymentsTable {
+  id: Generated<string>;
+  /** What was charged never changes. */
+  merchant_id: InsertOnly<string>;
+  /** Cents. */
+  amount: InsertOnly<bigint>;
+  /** Cents; our platform fee. */
+  fee: InsertOnly<bigint>;
+  currency: ReadOnly<'USD'>;
+  /** Starts at the DB default ('processing'); changes only along section 6. */
+  status: ColumnType<PaymentStatus, never, PaymentStatus>;
+  /** Cents. Starts at the DB default (0); grows with each refund. */
+  refunded_amount: ColumnType<bigint, never, bigint>;
+  /** Null until a dispute opens; set by an update, never on insert. */
+  dispute_id: ColumnType<string | null, never, string>;
+  /** Cents. Null until a dispute opens. */
+  disputed_amount: ColumnType<bigint | null, never, bigint>;
+  created_at: ReadOnly<Date>;
+  /** To be set by the DB on every update (state machine trigger, next step). */
+  updated_at: ReadOnly<Date>;
 }
