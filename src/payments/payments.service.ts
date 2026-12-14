@@ -159,4 +159,64 @@ export class PaymentsService {
         .executeTakeFirstOrThrow();
     });
   }
+
+  /** The card network opened a dispute: pull the funds from the merchant and move to disputed. */
+  async openDispute(
+    paymentId: string,
+    { disputeId, amount }: { disputeId: string; amount: bigint },
+  ): Promise<Payment> {
+    // Input-only check: reject before locking anything or posting to the ledger.
+    // (async, so this throw becomes a rejected promise like every other error.)
+    if (amount <= 0n) {
+      throw new Error(`dispute amount must be positive, got ${amount}`);
+    }
+
+    return this.withLockedPayment(paymentId, async (trx, payment) => {
+      // 1. Post first, with trx, so it rolls back if anything below throws.
+      const posted = await this.ledger.post(
+        {
+          type: 'dispute_opened',
+          disputeId,
+          paymentId: payment.id,
+          merchantId: payment.merchant_id,
+          amount,
+        },
+        trx,
+      );
+
+      // 2. This disputeId was posted before, so this is a retry. Return as-is.
+      if (!posted.created) {
+        return payment;
+      }
+
+      // 3. Only a succeeded or partially refunded payment can be disputed.
+      if (
+        payment.status !== 'succeeded' &&
+        payment.status !== 'partially_refunded'
+      ) {
+        throw new Error(
+          'payment status must be succeeded or partially_refunded',
+        );
+      }
+
+      // 4. Money already refunded can't be disputed too.
+      if (amount > payment.amount - payment.refunded_amount) {
+        throw new Error(
+          'dispute amount cannot be greater than what is left on the payment',
+        );
+      }
+
+      // 5. One dispute per payment: record it and move to disputed.
+      return trx
+        .updateTable('payments')
+        .set({
+          status: 'disputed',
+          dispute_id: disputeId,
+          disputed_amount: amount,
+        })
+        .where('id', '=', paymentId)
+        .returningAll()
+        .executeTakeFirstOrThrow();
+    });
+  }
 }
