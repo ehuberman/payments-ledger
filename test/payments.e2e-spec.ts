@@ -108,20 +108,21 @@ describe('PaymentsService', () => {
     expect(await ledger.balance({ merchantId })).toBe(0n);
   });
 
-  describe('refund', () => {
-    /** A $100 payment ($3 fee) that has succeeded: merchant balance -9700. */
-    const succeededPayment = async () => {
-      const merchantId = newMerchant();
-      const payment = await payments.create({
-        merchantId,
-        amount: 10000n,
-        fee: 300n,
-      });
-      await payments.markSucceeded(payment.id);
-      return { merchantId, paymentId: payment.id };
-    };
-    const newRefundId = () => `r_${randomUUID()}`;
+  /** A $100 payment ($3 fee) that has succeeded: merchant balance -9700. */
+  const succeededPayment = async () => {
+    const merchantId = newMerchant();
+    const payment = await payments.create({
+      merchantId,
+      amount: 10000n,
+      fee: 300n,
+    });
+    await payments.markSucceeded(payment.id);
+    return { merchantId, paymentId: payment.id };
+  };
+  const newRefundId = () => `r_${randomUUID()}`;
+  const newDisputeId = () => `d_${randomUUID()}`;
 
+  describe('refund', () => {
     it('the timeline: partial, partial, too much, the rest, then nothing left', async () => {
       const { merchantId, paymentId } = await succeededPayment();
 
@@ -232,6 +233,224 @@ describe('PaymentsService', () => {
       await expect(
         payments.refund(payment.id, { refundId: newRefundId(), amount: 1000n }),
       ).rejects.toThrow('must be succeeded or partially_refunded');
+    });
+  });
+
+  describe('openDispute', () => {
+    it('moves to disputed, records the dispute, and pulls the funds from the merchant', async () => {
+      const { merchantId, paymentId } = await succeededPayment();
+
+      const p = await payments.openDispute(paymentId, {
+        disputeId: 'd_net_1_' + paymentId,
+        amount: 10000n,
+      });
+
+      expect(p).toMatchObject({
+        status: 'disputed',
+        dispute_id: 'd_net_1_' + paymentId,
+        disputed_amount: 10000n,
+      });
+      // -9700 from the charge, +10000 taken back: the merchant now owes the $3 fee.
+      expect(await ledger.balance({ merchantId })).toBe(300n);
+    });
+
+    it('after a partial refund, only what is left can be disputed', async () => {
+      const { merchantId, paymentId } = await succeededPayment();
+      await payments.refund(paymentId, {
+        refundId: newRefundId(),
+        amount: 3000n,
+      });
+
+      // $100 paid, $30 refunded: disputing the full $100 would take the $30 twice.
+      await expect(
+        payments.openDispute(paymentId, {
+          disputeId: newDisputeId(),
+          amount: 10000n,
+        }),
+      ).rejects.toThrow('greater than what is left');
+      // ...and that rejected attempt's ledger posting was rolled back.
+      expect(await ledger.balance({ merchantId })).toBe(-6700n);
+
+      const p = await payments.openDispute(paymentId, {
+        disputeId: newDisputeId(),
+        amount: 7000n,
+      });
+      expect(p).toMatchObject({ status: 'disputed', disputed_amount: 7000n });
+      expect(await ledger.balance({ merchantId })).toBe(300n);
+    });
+
+    it('a retry with the same disputeId returns the payment and posts once', async () => {
+      const { merchantId, paymentId } = await succeededPayment();
+      const disputeId = newDisputeId();
+
+      await payments.openDispute(paymentId, { disputeId, amount: 10000n });
+      const retried = await payments.openDispute(paymentId, {
+        disputeId,
+        amount: 10000n,
+      });
+
+      expect(retried.status).toBe('disputed');
+      expect(await ledger.balance({ merchantId })).toBe(300n);
+    });
+
+    it('a second, different dispute on the same payment is rejected', async () => {
+      const { paymentId } = await succeededPayment();
+      await payments.openDispute(paymentId, {
+        disputeId: newDisputeId(),
+        amount: 10000n,
+      });
+
+      await expect(
+        payments.openDispute(paymentId, {
+          disputeId: newDisputeId(),
+          amount: 10000n,
+        }),
+      ).rejects.toThrow('must be succeeded or partially_refunded');
+    });
+
+    it('a disputed payment cannot be refunded', async () => {
+      const { paymentId } = await succeededPayment();
+      await payments.openDispute(paymentId, {
+        disputeId: newDisputeId(),
+        amount: 10000n,
+      });
+
+      await expect(
+        payments.refund(paymentId, { refundId: newRefundId(), amount: 1000n }),
+      ).rejects.toThrow('must be succeeded or partially_refunded');
+    });
+
+    it('cannot dispute a payment that never succeeded', async () => {
+      const payment = await payments.create({
+        merchantId: newMerchant(),
+        amount: 10000n,
+        fee: 300n,
+      });
+
+      await expect(
+        payments.openDispute(payment.id, {
+          disputeId: newDisputeId(),
+          amount: 10000n,
+        }),
+      ).rejects.toThrow('must be succeeded or partially_refunded');
+    });
+
+    it.each([0n, -500n])(
+      'rejects a non-positive amount (%s) and posts nothing',
+      async (amount) => {
+        const { merchantId, paymentId } = await succeededPayment();
+
+        await expect(
+          payments.openDispute(paymentId, {
+            disputeId: newDisputeId(),
+            amount,
+          }),
+        ).rejects.toThrow('must be positive');
+        expect(await ledger.balance({ merchantId })).toBe(-9700n);
+      },
+    );
+  });
+
+  describe('resolveDispute', () => {
+    /** A $100 payment with a full $100 dispute open: merchant balance +300. */
+    const disputedPayment = async () => {
+      const { merchantId, paymentId } = await succeededPayment();
+      const disputeId = newDisputeId();
+      await payments.openDispute(paymentId, { disputeId, amount: 10000n });
+      return { merchantId, paymentId, disputeId };
+    };
+
+    it('won: moves to dispute_won and returns the funds to the merchant', async () => {
+      const { merchantId, paymentId, disputeId } = await disputedPayment();
+
+      const p = await payments.resolveDispute(paymentId, {
+        disputeId,
+        outcome: 'won',
+      });
+
+      expect(p.status).toBe('dispute_won');
+      // Back to where the charge left it: the merchant is owed $97.
+      expect(await ledger.balance({ merchantId })).toBe(-9700n);
+    });
+
+    it('lost: moves to dispute_lost and posts nothing', async () => {
+      const { merchantId, paymentId, disputeId } = await disputedPayment();
+
+      const p = await payments.resolveDispute(paymentId, {
+        disputeId,
+        outcome: 'lost',
+      });
+
+      expect(p.status).toBe('dispute_lost');
+      // The funds already left when the dispute opened.
+      expect(await ledger.balance({ merchantId })).toBe(300n);
+    });
+
+    it.each(['won', 'lost'] as const)(
+      'a retry of %s returns the payment and posts nothing more',
+      async (outcome) => {
+        const { merchantId, paymentId, disputeId } = await disputedPayment();
+
+        await payments.resolveDispute(paymentId, { disputeId, outcome });
+        const balance = await ledger.balance({ merchantId });
+        const retried = await payments.resolveDispute(paymentId, {
+          disputeId,
+          outcome,
+        });
+
+        expect(retried.status).toBe(
+          outcome === 'won' ? 'dispute_won' : 'dispute_lost',
+        );
+        expect(await ledger.balance({ merchantId })).toBe(balance);
+      },
+    );
+
+    it('a contradicting outcome is rejected: lost, then told won', async () => {
+      const { merchantId, paymentId, disputeId } = await disputedPayment();
+      await payments.resolveDispute(paymentId, { disputeId, outcome: 'lost' });
+
+      await expect(
+        payments.resolveDispute(paymentId, { disputeId, outcome: 'won' }),
+      ).rejects.toThrow('cannot resolve a dispute in status dispute_lost');
+      // No money was returned.
+      expect(await ledger.balance({ merchantId })).toBe(300n);
+    });
+
+    it('rejects a disputeId that does not match the payment', async () => {
+      const { paymentId } = await disputedPayment();
+
+      await expect(
+        payments.resolveDispute(paymentId, {
+          disputeId: newDisputeId(),
+          outcome: 'won',
+        }),
+      ).rejects.toThrow('does not match');
+    });
+
+    it('rejects a payment with no open dispute', async () => {
+      const { paymentId } = await succeededPayment();
+
+      await expect(
+        payments.resolveDispute(paymentId, {
+          disputeId: newDisputeId(),
+          outcome: 'won',
+        }),
+      ).rejects.toThrow('cannot resolve a dispute in status succeeded');
+    });
+
+    it('won after a partial refund returns only the disputed amount', async () => {
+      const { merchantId, paymentId } = await succeededPayment();
+      await payments.refund(paymentId, {
+        refundId: newRefundId(),
+        amount: 3000n,
+      });
+      const disputeId = newDisputeId();
+      await payments.openDispute(paymentId, { disputeId, amount: 7000n });
+
+      await payments.resolveDispute(paymentId, { disputeId, outcome: 'won' });
+
+      // -9700 charge, +3000 refund, +7000 dispute, -7000 won.
+      expect(await ledger.balance({ merchantId })).toBe(-6700n);
     });
   });
 });

@@ -12,11 +12,12 @@ A payments backend designed around a double-entry ledger, idempotent money movem
 - **Idempotent posting:** every ledger event has a unique key. A retry returns the original result instead of posting twice, and a retry with the same key but different details is rejected (§5).
 - **Payment lifecycle:** create a payment, then mark it succeeded (posting the charge) or failed (§6).
 - **Refunds:** partial and full. Two refunds arriving at the same moment can't both spend the same money (row lock), a refund can never exceed what is left, and a retried refund returns the same result as the original. The ledger posting and the payment update commit or roll back together.
+- **Disputes:** opening a dispute pulls the funds from the merchant; a won dispute returns them and a lost one posts nothing (§3). Money already refunded can't be disputed again, retries return the same result, and a contradicting outcome (lost, then told won) is rejected. With this, every transition in the payment state machine has a tested method (§6).
 - **Database guards:** a trigger enforces the payment state machine, rejecting illegal status changes (e.g. `failed → succeeded`) even if the service code has a bug. New payments must start in `processing` with nothing refunded or disputed (§6).
 
-**Next:** disputes (open / won / lost).
+**Next:** the dispute-triage agent (§8).
 
-**Designed, not yet built:** webhooks and the transactional outbox (§7), the dispute-triage agent (§8).
+**Designed, not yet built:** the HTTP API with `Idempotency-Key` headers (§5), webhooks and the transactional outbox (§7).
 
 ## Stack
 
