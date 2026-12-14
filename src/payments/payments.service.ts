@@ -219,4 +219,61 @@ export class PaymentsService {
         .executeTakeFirstOrThrow();
     });
   }
+
+  /**
+   * The card network decided the dispute. Won: the funds go back to the
+   * merchant. Lost: they stay with the customer, so nothing posts (section 3).
+   */
+  async resolveDispute(
+    paymentId: string,
+    { disputeId, outcome }: { disputeId: string; outcome: 'won' | 'lost' },
+  ): Promise<Payment> {
+    return this.withLockedPayment(paymentId, async (trx, payment) => {
+      const newStatus = outcome === 'won' ? 'dispute_won' : 'dispute_lost';
+
+      // 1. Retry: already resolved this same way. "Lost" posts nothing to the
+      //    ledger, so the payment's status is the record of what happened.
+      if (payment.status === newStatus && payment.dispute_id === disputeId) {
+        return payment;
+      }
+
+      // 2. Only an open dispute can be resolved. This also rejects a conflict:
+      //    already lost, now told won (or the reverse).
+      if (payment.status !== 'disputed') {
+        throw new Error(
+          `payment ${paymentId}: cannot resolve a dispute in status ${payment.status}`,
+        );
+      }
+
+      // 3. It must be this payment's dispute.
+      if (disputeId !== payment.dispute_id) {
+        throw new Error(
+          `dispute ${disputeId} does not match the payment's dispute ${payment.dispute_id}`,
+        );
+      }
+
+      // 4. Won: return the funds to the merchant, with trx so it commits with
+      //    the status change. Status is disputed, so disputed_amount is set.
+      if (outcome === 'won') {
+        await this.ledger.post(
+          {
+            type: 'dispute_won',
+            disputeId,
+            paymentId: payment.id,
+            merchantId: payment.merchant_id,
+            amount: payment.disputed_amount as bigint,
+          },
+          trx,
+        );
+      }
+
+      // 5. One update for both outcomes.
+      return trx
+        .updateTable('payments')
+        .set({ status: newStatus })
+        .where('id', '=', paymentId)
+        .returningAll()
+        .executeTakeFirstOrThrow();
+    });
+  }
 }
