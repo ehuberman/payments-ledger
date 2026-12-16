@@ -47,7 +47,12 @@ describe('LedgerService', () => {
   async function newPayment(merchantId: string): Promise<string> {
     const row = await db
       .insertInto('payments')
-      .values({ merchant_id: merchantId, amount: 10000n, fee: 300n })
+      .values({
+        merchant_id: merchantId,
+        customer_id: 'cus_test',
+        amount: 10000n,
+        fee: 300n,
+      })
       .returning('id')
       .executeTakeFirstOrThrow();
     return row.id;
