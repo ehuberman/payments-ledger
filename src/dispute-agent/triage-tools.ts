@@ -140,7 +140,30 @@ export class TriageTools {
 
   /** The same customer's other payments, newest first. */
   async getCustomerHistory(paymentId: string): Promise<CustomerPaymentRow[]> {
-    throw new Error('TODO: getCustomerHistory');
+    const payment = await this.db
+      .selectFrom('payments')
+      .select('customer_id')
+      .where('id', '=', paymentId)
+      .executeTakeFirst();
+
+    if (!payment || payment.customer_id === 'legacy') {
+      return [];
+    }
+    return await this.db
+      .selectFrom('payments')
+      .select([
+        'id',
+        'merchant_id',
+        'amount',
+        'refunded_amount',
+        'status',
+        'dispute_reason',
+        'created_at',
+      ])
+      .where('customer_id', '=', payment.customer_id)
+      .where('id', '!=', paymentId)
+      .orderBy('created_at', 'desc')
+      .execute();
   }
 
   /** Order and delivery records for the payment. */
