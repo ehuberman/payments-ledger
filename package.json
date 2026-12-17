@@ -22,6 +22,7 @@
     "migrate:down": "node --env-file=.env -r ts-node/register src/database/migrate.ts down"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.22.0",
     "@nestjs/common": "^11.0.1",
     "@nestjs/config": "^4.0.4",
     "@nestjs/core": "^11.0.1",
