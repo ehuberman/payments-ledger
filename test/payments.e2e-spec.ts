@@ -271,6 +271,7 @@ describe('PaymentsService', () => {
       const { merchantId, paymentId } = await succeededPayment();
 
       const p = await payments.openDispute(paymentId, {
+        reason: 'fraudulent',
         disputeId: 'd_net_1_' + paymentId,
         amount: 10000n,
       });
@@ -279,6 +280,7 @@ describe('PaymentsService', () => {
         status: 'disputed',
         dispute_id: 'd_net_1_' + paymentId,
         disputed_amount: 10000n,
+        dispute_reason: 'fraudulent',
       });
       // -9700 from the charge, +10000 taken back: the merchant now owes the $3 fee.
       expect(await ledger.balance({ merchantId })).toBe(300n);
@@ -294,6 +296,7 @@ describe('PaymentsService', () => {
       // $100 paid, $30 refunded: disputing the full $100 would take the $30 twice.
       await expect(
         payments.openDispute(paymentId, {
+          reason: 'fraudulent',
           disputeId: newDisputeId(),
           amount: 10000n,
         }),
@@ -302,6 +305,7 @@ describe('PaymentsService', () => {
       expect(await ledger.balance({ merchantId })).toBe(-6700n);
 
       const p = await payments.openDispute(paymentId, {
+        reason: 'fraudulent',
         disputeId: newDisputeId(),
         amount: 7000n,
       });
@@ -313,8 +317,13 @@ describe('PaymentsService', () => {
       const { merchantId, paymentId } = await succeededPayment();
       const disputeId = newDisputeId();
 
-      await payments.openDispute(paymentId, { disputeId, amount: 10000n });
+      await payments.openDispute(paymentId, {
+        disputeId,
+        reason: 'fraudulent',
+        amount: 10000n,
+      });
       const retried = await payments.openDispute(paymentId, {
+        reason: 'fraudulent',
         disputeId,
         amount: 10000n,
       });
@@ -326,12 +335,14 @@ describe('PaymentsService', () => {
     it('a second, different dispute on the same payment is rejected', async () => {
       const { paymentId } = await succeededPayment();
       await payments.openDispute(paymentId, {
+        reason: 'fraudulent',
         disputeId: newDisputeId(),
         amount: 10000n,
       });
 
       await expect(
         payments.openDispute(paymentId, {
+          reason: 'fraudulent',
           disputeId: newDisputeId(),
           amount: 10000n,
         }),
@@ -341,6 +352,7 @@ describe('PaymentsService', () => {
     it('a disputed payment cannot be refunded', async () => {
       const { paymentId } = await succeededPayment();
       await payments.openDispute(paymentId, {
+        reason: 'fraudulent',
         disputeId: newDisputeId(),
         amount: 10000n,
       });
@@ -360,6 +372,7 @@ describe('PaymentsService', () => {
 
       await expect(
         payments.openDispute(payment.id, {
+          reason: 'fraudulent',
           disputeId: newDisputeId(),
           amount: 10000n,
         }),
@@ -373,6 +386,7 @@ describe('PaymentsService', () => {
 
         await expect(
           payments.openDispute(paymentId, {
+            reason: 'fraudulent',
             disputeId: newDisputeId(),
             amount,
           }),
@@ -387,7 +401,11 @@ describe('PaymentsService', () => {
     const disputedPayment = async () => {
       const { merchantId, paymentId } = await succeededPayment();
       const disputeId = newDisputeId();
-      await payments.openDispute(paymentId, { disputeId, amount: 10000n });
+      await payments.openDispute(paymentId, {
+        disputeId,
+        reason: 'fraudulent',
+        amount: 10000n,
+      });
       return { merchantId, paymentId, disputeId };
     };
 
@@ -400,6 +418,7 @@ describe('PaymentsService', () => {
       });
 
       expect(p.status).toBe('dispute_won');
+      expect(p.dispute_reason).toBe('fraudulent'); // kept for history
       // Back to where the charge left it: the merchant is owed $97.
       expect(await ledger.balance({ merchantId })).toBe(-9700n);
     });
@@ -476,7 +495,11 @@ describe('PaymentsService', () => {
         amount: 3000n,
       });
       const disputeId = newDisputeId();
-      await payments.openDispute(paymentId, { disputeId, amount: 7000n });
+      await payments.openDispute(paymentId, {
+        disputeId,
+        reason: 'fraudulent',
+        amount: 7000n,
+      });
 
       await payments.resolveDispute(paymentId, { disputeId, outcome: 'won' });
 
