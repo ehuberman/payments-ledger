@@ -1,7 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { Kysely, Selectable, Transaction } from 'kysely';
 import { DB } from '../database/database.module';
-import { Database, PaymentsTable } from '../database/schema';
+import { Database, PaymentsTable, DisputeReason } from '../database/schema';
 import { LedgerService } from '../ledger/ledger.service';
 
 /** A payment row as read from the database. */
@@ -20,16 +20,24 @@ export class PaymentsService {
 
   async create({
     merchantId,
+    customerId,
     amount,
     fee,
   }: {
     merchantId: string;
+    customerId: string;
     amount: bigint;
     fee: bigint;
   }): Promise<Payment> {
+    if (customerId.length === 0) {
+      throw new Error('customer id cannot be empty');
+    }
+    if (customerId.includes(':')) {
+      throw new Error('CustomerID cannot contain a :');
+    }
     const newPayment = await this.db
       .insertInto('payments')
-      .values({ merchant_id: merchantId, amount, fee })
+      .values({ merchant_id: merchantId, customer_id: customerId, amount, fee })
       .returningAll()
       .executeTakeFirstOrThrow();
     return newPayment;
@@ -163,7 +171,11 @@ export class PaymentsService {
   /** The card network opened a dispute: pull the funds from the merchant and move to disputed. */
   async openDispute(
     paymentId: string,
-    { disputeId, amount }: { disputeId: string; amount: bigint },
+    {
+      disputeId,
+      reason,
+      amount,
+    }: { disputeId: string; reason: DisputeReason; amount: bigint },
   ): Promise<Payment> {
     // Input-only check: reject before locking anything or posting to the ledger.
     // (async, so this throw becomes a rejected promise like every other error.)
@@ -213,6 +225,7 @@ export class PaymentsService {
           status: 'disputed',
           dispute_id: disputeId,
           disputed_amount: amount,
+          dispute_reason: reason,
         })
         .where('id', '=', paymentId)
         .returningAll()

@@ -29,6 +29,7 @@ describe('PaymentsService', () => {
 
   it('create: a new payment starts in processing', async () => {
     const payment = await payments.create({
+      customerId: 'cus_test',
       merchantId: 'acme',
       amount: 10000n,
       fee: 300n,
@@ -36,6 +37,7 @@ describe('PaymentsService', () => {
 
     expect(payment).toMatchObject({
       merchant_id: 'acme',
+      customer_id: 'cus_test',
       amount: 10000n,
       fee: 300n,
       status: 'processing',
@@ -43,9 +45,32 @@ describe('PaymentsService', () => {
     });
   });
 
+  it('create: rejects an empty customer id', async () => {
+    await expect(
+      payments.create({
+        customerId: '',
+        merchantId: 'acme',
+        amount: 10000n,
+        fee: 300n,
+      }),
+    ).rejects.toThrow('cannot be empty');
+  });
+
+  it('create: rejects a customer id containing ":"', async () => {
+    await expect(
+      payments.create({
+        customerId: 'cus:1',
+        merchantId: 'acme',
+        amount: 10000n,
+        fee: 300n,
+      }),
+    ).rejects.toThrow('cannot contain');
+  });
+
   it('markSucceeded: moves processing -> succeeded', async () => {
     const merchantId = newMerchant();
     const payment = await payments.create({
+      customerId: 'cus_test',
       merchantId,
       amount: 10000n,
       fee: 300n,
@@ -61,6 +86,7 @@ describe('PaymentsService', () => {
   it('markSucceeded: a second "succeeded" is rejected and posts nothing', async () => {
     const merchantId = newMerchant();
     const payment = await payments.create({
+      customerId: 'cus_test',
       merchantId,
       amount: 10000n,
       fee: 300n,
@@ -82,6 +108,7 @@ describe('PaymentsService', () => {
   it('markFailed: moves processing -> failed and posts nothing', async () => {
     const merchantId = newMerchant();
     const payment = await payments.create({
+      customerId: 'cus_test',
       merchantId,
       amount: 10000n,
       fee: 300n,
@@ -96,6 +123,7 @@ describe('PaymentsService', () => {
   it('markFailed: failed is final, so a later success is rejected', async () => {
     const merchantId = newMerchant();
     const payment = await payments.create({
+      customerId: 'cus_test',
       merchantId,
       amount: 10000n,
       fee: 300n,
@@ -112,6 +140,7 @@ describe('PaymentsService', () => {
   const succeededPayment = async () => {
     const merchantId = newMerchant();
     const payment = await payments.create({
+      customerId: 'cus_test',
       merchantId,
       amount: 10000n,
       fee: 300n,
@@ -225,6 +254,7 @@ describe('PaymentsService', () => {
 
     it('cannot refund a payment that never succeeded', async () => {
       const payment = await payments.create({
+        customerId: 'cus_test',
         merchantId: newMerchant(),
         amount: 10000n,
         fee: 300n,
@@ -241,6 +271,7 @@ describe('PaymentsService', () => {
       const { merchantId, paymentId } = await succeededPayment();
 
       const p = await payments.openDispute(paymentId, {
+        reason: 'fraudulent',
         disputeId: 'd_net_1_' + paymentId,
         amount: 10000n,
       });
@@ -249,6 +280,7 @@ describe('PaymentsService', () => {
         status: 'disputed',
         dispute_id: 'd_net_1_' + paymentId,
         disputed_amount: 10000n,
+        dispute_reason: 'fraudulent',
       });
       // -9700 from the charge, +10000 taken back: the merchant now owes the $3 fee.
       expect(await ledger.balance({ merchantId })).toBe(300n);
@@ -264,6 +296,7 @@ describe('PaymentsService', () => {
       // $100 paid, $30 refunded: disputing the full $100 would take the $30 twice.
       await expect(
         payments.openDispute(paymentId, {
+          reason: 'fraudulent',
           disputeId: newDisputeId(),
           amount: 10000n,
         }),
@@ -272,6 +305,7 @@ describe('PaymentsService', () => {
       expect(await ledger.balance({ merchantId })).toBe(-6700n);
 
       const p = await payments.openDispute(paymentId, {
+        reason: 'fraudulent',
         disputeId: newDisputeId(),
         amount: 7000n,
       });
@@ -283,8 +317,13 @@ describe('PaymentsService', () => {
       const { merchantId, paymentId } = await succeededPayment();
       const disputeId = newDisputeId();
 
-      await payments.openDispute(paymentId, { disputeId, amount: 10000n });
+      await payments.openDispute(paymentId, {
+        disputeId,
+        reason: 'fraudulent',
+        amount: 10000n,
+      });
       const retried = await payments.openDispute(paymentId, {
+        reason: 'fraudulent',
         disputeId,
         amount: 10000n,
       });
@@ -296,12 +335,14 @@ describe('PaymentsService', () => {
     it('a second, different dispute on the same payment is rejected', async () => {
       const { paymentId } = await succeededPayment();
       await payments.openDispute(paymentId, {
+        reason: 'fraudulent',
         disputeId: newDisputeId(),
         amount: 10000n,
       });
 
       await expect(
         payments.openDispute(paymentId, {
+          reason: 'fraudulent',
           disputeId: newDisputeId(),
           amount: 10000n,
         }),
@@ -311,6 +352,7 @@ describe('PaymentsService', () => {
     it('a disputed payment cannot be refunded', async () => {
       const { paymentId } = await succeededPayment();
       await payments.openDispute(paymentId, {
+        reason: 'fraudulent',
         disputeId: newDisputeId(),
         amount: 10000n,
       });
@@ -322,6 +364,7 @@ describe('PaymentsService', () => {
 
     it('cannot dispute a payment that never succeeded', async () => {
       const payment = await payments.create({
+        customerId: 'cus_test',
         merchantId: newMerchant(),
         amount: 10000n,
         fee: 300n,
@@ -329,6 +372,7 @@ describe('PaymentsService', () => {
 
       await expect(
         payments.openDispute(payment.id, {
+          reason: 'fraudulent',
           disputeId: newDisputeId(),
           amount: 10000n,
         }),
@@ -342,6 +386,7 @@ describe('PaymentsService', () => {
 
         await expect(
           payments.openDispute(paymentId, {
+            reason: 'fraudulent',
             disputeId: newDisputeId(),
             amount,
           }),
@@ -356,7 +401,11 @@ describe('PaymentsService', () => {
     const disputedPayment = async () => {
       const { merchantId, paymentId } = await succeededPayment();
       const disputeId = newDisputeId();
-      await payments.openDispute(paymentId, { disputeId, amount: 10000n });
+      await payments.openDispute(paymentId, {
+        disputeId,
+        reason: 'fraudulent',
+        amount: 10000n,
+      });
       return { merchantId, paymentId, disputeId };
     };
 
@@ -369,6 +418,7 @@ describe('PaymentsService', () => {
       });
 
       expect(p.status).toBe('dispute_won');
+      expect(p.dispute_reason).toBe('fraudulent'); // kept for history
       // Back to where the charge left it: the merchant is owed $97.
       expect(await ledger.balance({ merchantId })).toBe(-9700n);
     });
@@ -445,7 +495,11 @@ describe('PaymentsService', () => {
         amount: 3000n,
       });
       const disputeId = newDisputeId();
-      await payments.openDispute(paymentId, { disputeId, amount: 7000n });
+      await payments.openDispute(paymentId, {
+        disputeId,
+        reason: 'fraudulent',
+        amount: 7000n,
+      });
 
       await payments.resolveDispute(paymentId, { disputeId, outcome: 'won' });
 
