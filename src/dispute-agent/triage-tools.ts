@@ -135,7 +135,22 @@ export class TriageTools {
    *         -> accounts (id, code)
    */
   async getLedgerEntries(paymentId: string): Promise<LedgerEntryRow[]> {
-    throw new Error('TODO: getLedgerEntries');
+    const entries = await this.db
+      .selectFrom('journal_transactions')
+      .innerJoin('entries', 'entries.transaction_id', 'journal_transactions.id')
+      .innerJoin('accounts', 'entries.account_id', 'accounts.id')
+      .select([
+        'journal_transactions.event_key as event_key',
+        'accounts.code as account_code',
+        'entries.amount as amount',
+        'entries.created_at as created_at',
+      ])
+      .where('journal_transactions.payment_id', '=', paymentId)
+      .orderBy('created_at', 'asc')
+      .orderBy('entries.id')
+      .execute();
+
+    return entries;
   }
 
   /** The same customer's other payments, newest first. */
