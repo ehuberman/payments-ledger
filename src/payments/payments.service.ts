@@ -20,16 +20,24 @@ export class PaymentsService {
 
   async create({
     merchantId,
+    customerId,
     amount,
     fee,
   }: {
     merchantId: string;
+    customerId: string;
     amount: bigint;
     fee: bigint;
   }): Promise<Payment> {
+    if (customerId.length === 0) {
+      throw new Error('customer id cannot be empty');
+    }
+    if (customerId.includes(':')) {
+      throw new Error('CustomerID cannot contain a :');
+    }
     const newPayment = await this.db
       .insertInto('payments')
-      .values({ merchant_id: merchantId, amount, fee })
+      .values({ merchant_id: merchantId, customer_id: customerId, amount, fee })
       .returningAll()
       .executeTakeFirstOrThrow();
     return newPayment;

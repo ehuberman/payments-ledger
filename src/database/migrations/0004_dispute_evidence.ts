@@ -31,8 +31,8 @@ export async function up(db: Kysely<any>): Promise<void> {
 }
 
 export async function down(db: Kysely<any>): Promise<void> {
-  await sql`DROP TABLE orders`.execute(
+  await sql`DROP TABLE orders`.execute(db);
+  await sql`ALTER TABLE payments DROP COLUMN dispute_reason, DROP COLUMN customer_id`.execute(
     db,
   );
-  await sql`ALTER TABLE payments DROP COLUMN dispute_reason, DROP COLUMN customer_id`.execute(db);
 }

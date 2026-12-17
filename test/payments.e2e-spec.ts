@@ -29,6 +29,7 @@ describe('PaymentsService', () => {
 
   it('create: a new payment starts in processing', async () => {
     const payment = await payments.create({
+      customerId: 'cus_test',
       merchantId: 'acme',
       amount: 10000n,
       fee: 300n,
@@ -36,6 +37,7 @@ describe('PaymentsService', () => {
 
     expect(payment).toMatchObject({
       merchant_id: 'acme',
+      customer_id: 'cus_test',
       amount: 10000n,
       fee: 300n,
       status: 'processing',
@@ -43,9 +45,32 @@ describe('PaymentsService', () => {
     });
   });
 
+  it('create: rejects an empty customer id', async () => {
+    await expect(
+      payments.create({
+        customerId: '',
+        merchantId: 'acme',
+        amount: 10000n,
+        fee: 300n,
+      }),
+    ).rejects.toThrow('cannot be empty');
+  });
+
+  it('create: rejects a customer id containing ":"', async () => {
+    await expect(
+      payments.create({
+        customerId: 'cus:1',
+        merchantId: 'acme',
+        amount: 10000n,
+        fee: 300n,
+      }),
+    ).rejects.toThrow('cannot contain');
+  });
+
   it('markSucceeded: moves processing -> succeeded', async () => {
     const merchantId = newMerchant();
     const payment = await payments.create({
+      customerId: 'cus_test',
       merchantId,
       amount: 10000n,
       fee: 300n,
@@ -61,6 +86,7 @@ describe('PaymentsService', () => {
   it('markSucceeded: a second "succeeded" is rejected and posts nothing', async () => {
     const merchantId = newMerchant();
     const payment = await payments.create({
+      customerId: 'cus_test',
       merchantId,
       amount: 10000n,
       fee: 300n,
@@ -82,6 +108,7 @@ describe('PaymentsService', () => {
   it('markFailed: moves processing -> failed and posts nothing', async () => {
     const merchantId = newMerchant();
     const payment = await payments.create({
+      customerId: 'cus_test',
       merchantId,
       amount: 10000n,
       fee: 300n,
@@ -96,6 +123,7 @@ describe('PaymentsService', () => {
   it('markFailed: failed is final, so a later success is rejected', async () => {
     const merchantId = newMerchant();
     const payment = await payments.create({
+      customerId: 'cus_test',
       merchantId,
       amount: 10000n,
       fee: 300n,
@@ -112,6 +140,7 @@ describe('PaymentsService', () => {
   const succeededPayment = async () => {
     const merchantId = newMerchant();
     const payment = await payments.create({
+      customerId: 'cus_test',
       merchantId,
       amount: 10000n,
       fee: 300n,
@@ -225,6 +254,7 @@ describe('PaymentsService', () => {
 
     it('cannot refund a payment that never succeeded', async () => {
       const payment = await payments.create({
+        customerId: 'cus_test',
         merchantId: newMerchant(),
         amount: 10000n,
         fee: 300n,
@@ -322,6 +352,7 @@ describe('PaymentsService', () => {
 
     it('cannot dispute a payment that never succeeded', async () => {
       const payment = await payments.create({
+        customerId: 'cus_test',
         merchantId: newMerchant(),
         amount: 10000n,
         fee: 300n,
