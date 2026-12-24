@@ -15,6 +15,8 @@ import { Payment } from '../payments/payments.service';
 
 /** One leg of one ledger transaction for a payment. */
 export interface LedgerEntryRow {
+  /** The entry's own id (entries.id), so the agent can cite it as evidence. */
+  id: bigint;
   /** Which business event this was, e.g. 'charge:<id>:succeeded'. */
   event_key: string;
   /** The account the money moved in or out of, e.g. 'merchant_balance:acme'. */
@@ -62,8 +64,8 @@ export const TRIAGE_TOOL_DEFINITIONS: Anthropic.Tool[] = [
   {
     name: 'get_ledger_entries',
     description:
-      'Get every ledger entry posted for a payment, oldest first: the event key ' +
-      '(charge, refund, dispute), the account, and the signed amount in cents. ' +
+      'Get every ledger entry posted for a payment, oldest first: the entry id, the ' +
+      'event key (charge, refund, dispute), the account, and the signed amount in cents. ' +
       'This is the money history of the payment.',
     strict: true,
     input_schema: {
@@ -144,6 +146,7 @@ export class TriageTools {
         'accounts.code as account_code',
         'entries.amount as amount',
         'entries.created_at as created_at',
+        'entries.id',
       ])
       .where('journal_transactions.payment_id', '=', paymentId)
       .orderBy('created_at', 'asc')

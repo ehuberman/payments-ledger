@@ -1,5 +1,10 @@
 import Anthropic from '@anthropic-ai/sdk';
-import { MAX_TURNS, TriageAgent, TriageRecommendation } from './triage-agent';
+import {
+  Evidence,
+  MAX_TURNS,
+  TriageAgent,
+  TriageRecommendation,
+} from './triage-agent';
 import { TriageTools } from './triage-tools';
 
 /**
@@ -26,13 +31,25 @@ const ANSWER: TriageRecommendation = {
   recommendation: 'contest',
   confidence: 'high',
   evidence: [
-    { record_id: 'ord_1', record_type: 'order', fact: 'Delivered on Dec 2' },
+    {
+      record_id: 'pay_1',
+      record_type: 'payment',
+      fact: 'Paid $100, not refunded',
+    },
   ],
   draft_response: 'The order was delivered with tracking.',
 };
-const finalAnswer = reply('end_turn', [
-  { type: 'text', text: JSON.stringify(ANSWER) },
-]);
+const answerWith = (answer: TriageRecommendation) =>
+  reply('end_turn', [{ type: 'text', text: JSON.stringify(answer) }]);
+const finalAnswer = answerWith(ANSWER);
+
+/** What each fake tool returns: rows with the ids the agent may cite. */
+const FAKE_RESULTS: Record<string, string> = {
+  get_payment: '{"id":"pay_1","amount":"10000"}',
+  get_orders: '[{"id":"ord_1","carrier":"UPS"}]',
+  get_ledger_entries: '[{"id":"101"},{"id":"102"}]',
+  get_customer_history: '[]',
+};
 
 /**
  * Builds an agent whose Claude plays back `replies` in order. `sent` records
@@ -49,7 +66,7 @@ function setup(replies: unknown[]) {
   });
   const client = { beta: { messages: { create } } } as unknown as Anthropic;
 
-  const run = jest.fn((name: string) => Promise.resolve(`{"from":"${name}"}`));
+  const run = jest.fn((name: string) => Promise.resolve(FAKE_RESULTS[name]));
   const tools = { run } as unknown as TriageTools;
 
   return { agent: new TriageAgent(tools, client), create, run, sent };
@@ -62,7 +79,11 @@ describe('TriageAgent loop', () => {
       finalAnswer,
     ]);
 
-    await expect(agent.triage('pay_1')).resolves.toEqual(ANSWER);
+    await expect(agent.triage('pay_1')).resolves.toEqual({
+      recommendation: ANSWER,
+      needs_manual_review: false,
+      dropped_evidence: [],
+    });
 
     expect(run).toHaveBeenCalledWith('get_payment', { payment_id: 'pay_1' });
     // Turn 2 sent the task, Claude's request, then the result for that request.
@@ -75,7 +96,7 @@ describe('TriageAgent loop', () => {
           {
             type: 'tool_result',
             tool_use_id: 'toolu_1',
-            content: '{"from":"get_payment"}',
+            content: FAKE_RESULTS.get_payment,
           },
         ],
       },
@@ -110,7 +131,8 @@ describe('TriageAgent loop', () => {
       finalAnswer,
     ]);
 
-    await expect(agent.triage('pay_1')).resolves.toEqual(ANSWER);
+    const result = await agent.triage('pay_1');
+    expect(result.recommendation).toEqual(ANSWER);
   });
 
   it.each(['refusal', 'max_tokens'])(
@@ -145,5 +167,65 @@ describe('TriageAgent loop', () => {
       `no recommendation after ${MAX_TURNS} turns`,
     );
     expect(create).toHaveBeenCalledTimes(MAX_TURNS);
+  });
+});
+
+describe('TriageAgent citation check', () => {
+  const fact = 'some fact';
+  const cite = (
+    record_type: Evidence['record_type'],
+    record_id: string,
+  ): Evidence => ({ record_type, record_id, fact });
+
+  /** Claude looks up the payment and orders, then answers citing `evidence`. */
+  const run = (evidence: Evidence[]) => {
+    const { agent } = setup([
+      reply('tool_use', [toolUse('toolu_1', 'get_payment')]),
+      reply('tool_use', [toolUse('toolu_2', 'get_orders')]),
+      answerWith({ ...ANSWER, evidence }),
+    ]);
+    return agent.triage('pay_1');
+  };
+
+  it('keeps citations of records the tools returned, across turns', async () => {
+    const evidence = [cite('payment', 'pay_1'), cite('order', 'ord_1')];
+
+    const result = await run(evidence);
+
+    expect(result.recommendation.evidence).toEqual(evidence);
+    expect(result.needs_manual_review).toBe(false);
+    expect(result.dropped_evidence).toEqual([]);
+  });
+
+  it('drops a made-up id and flags for review', async () => {
+    const made_up = cite('order', 'ord_999');
+
+    const result = await run([cite('order', 'ord_1'), made_up]);
+
+    expect(result.recommendation.evidence).toEqual([cite('order', 'ord_1')]);
+    expect(result.dropped_evidence).toEqual([made_up]);
+    expect(result.needs_manual_review).toBe(true);
+  });
+
+  it('drops a real id with the wrong type (the bug from the first demo run)', async () => {
+    const mislabelled = cite('ledger_entry', 'pay_1');
+
+    const result = await run([cite('payment', 'pay_1'), mislabelled]);
+
+    expect(result.dropped_evidence).toEqual([mislabelled]);
+    expect(result.needs_manual_review).toBe(true);
+  });
+
+  it('flags for review when no evidence is left', async () => {
+    const result = await run([cite('order', 'ord_999')]);
+
+    expect(result.recommendation.evidence).toEqual([]);
+    expect(result.needs_manual_review).toBe(true);
+  });
+
+  it('flags for review when Claude cites nothing at all', async () => {
+    const result = await run([]);
+
+    expect(result.needs_manual_review).toBe(true);
   });
 });
