@@ -19,7 +19,8 @@
     "test:debug": "node --inspect-brk -r tsconfig-paths/register -r ts-node/register node_modules/.bin/jest --runInBand",
     "test:e2e": "jest --config ./test/jest-e2e.json --runInBand",
     "migrate": "node --env-file=.env -r ts-node/register src/database/migrate.ts",
-    "migrate:down": "node --env-file=.env -r ts-node/register src/database/migrate.ts down"
+    "migrate:down": "node --env-file=.env -r ts-node/register src/database/migrate.ts down",
+    "triage:demo": "node --env-file=.env -r ts-node/register src/dispute-agent/run-triage.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.22.0",
